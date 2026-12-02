@@ -490,3 +490,233 @@ func TestAccessLogCarriesApplicationAndFor(t *testing.T) {
 }
 
 func loadConfigForTest(path string) (*config.Config, error) { return config.Load(path) }
+
+// TestMultiUpstreamRoutingAndSelectiveReload verifies that one connector
+// process routes disjoint services (and mixed machine ports) to two separate
+// hubs, isolates each hub to only its assigned services, and reloads ONLY the
+// changed upstream on SIGHUP without disrupting an active stream on the
+// untouched upstream.
+func TestMultiUpstreamRoutingAndSelectiveReload(t *testing.T) {
+	const tokenLLM = "cxn_abcdefghijklmnop_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	const tokenData = "cxn_bcdefghijklmnopq_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+	pubLLM, keyLLM, _ := ed25519.GenerateKey(rand.Reader)
+	gLLM, err := testgateway.New(tokenLLM, keyLLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gLLM.Site = "plant-a"
+	hubLLM := httptest.NewTLSServer(gLLM)
+	t.Cleanup(hubLLM.Close)
+
+	pubData, keyData, _ := ed25519.GenerateKey(rand.Reader)
+	gData, err := testgateway.New(tokenData, keyData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gData.Site = "plant-a"
+	hubData := httptest.NewTLSServer(gData)
+	t.Cleanup(hubData.Close)
+
+	releaseData := make(chan struct{})
+	svcLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"from":"llm"}`)
+	}))
+	t.Cleanup(svcLLM.Close)
+	svcData := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ping" {
+			io.WriteString(w, `{"from":"data"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: one\n\n")
+		w.(http.Flusher).Flush()
+		<-releaseData
+		io.WriteString(w, "data: two\n\n")
+	}))
+	t.Cleanup(svcData.Close)
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "connector.yaml")
+	accessPath := filepath.Join(dir, "access.log")
+	statusPath := filepath.Join(dir, "run", "status.json")
+	caLLM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hubLLM.Certificate().Raw}))
+	caData := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hubData.Certificate().Raw}))
+
+	writeCfg := func(llmIdle string) {
+		yamlText := fmt.Sprintf(`site: plant-a
+upstreams:
+  llm:
+    url: %s
+    token: %s
+    public-keys: [%s]
+    ca-certificate: |
+%s  cletus:
+    url: %s
+    token: %s
+    public-keys: [%s]
+    ca-certificate: |
+%saccess-log: %s
+status-file: %s
+services:
+  chat:
+    upstream: llm
+    address: %s
+    allowed-endpoints: [GET /v1/models]
+    idle-timeout: %s
+  data:
+    upstream: cletus
+    address: %s
+    allowed-endpoints: [GET /v1/ping, POST /v1/stream]
+    idle-timeout: 30s
+`,
+			hubLLM.URL, tokenLLM, base64.StdEncoding.EncodeToString(pubLLM), indent6(caLLM),
+			hubData.URL, tokenData, base64.StdEncoding.EncodeToString(pubData), indent6(caData),
+			accessPath, statusPath,
+			strings.TrimPrefix(svcLLM.URL, "http://"), llmIdle,
+			strings.TrimPrefix(svcData.URL, "http://"),
+		)
+		if err := os.WriteFile(cfgPath, []byte(yamlText), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg("30s")
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signals := make(chan os.Signal, 4)
+	logBuf := &syncBuffer{}
+	done := make(chan error, 1)
+	o := fast()
+	o.signals = signals
+	go func() { done <- run(cfgPath, cfg, logBuf, o) }()
+	t.Cleanup(func() {
+		select {
+		case <-releaseData:
+		default:
+			close(releaseData)
+		}
+		signals <- syscall.SIGTERM
+		signals <- syscall.SIGTERM
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+	})
+
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s\nlog:\n%s", what, logBuf.String())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	waitFor("both hubs connected", func() bool {
+		l1, d1 := gLLM.Sessions()
+		l2, d2 := gData.Sessions()
+		return l1 == 1 && d1 == 0 && l2 == 1 && d2 == 0
+	})
+
+	// Each hub reaches ONLY its assigned service.
+	req, _ := http.NewRequest("GET", "http://x/v1/models", nil)
+	resp, err := gLLM.RoundTrip(req, "chat")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("llm -> chat: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest("GET", "http://x/v1/ping", nil)
+	if resp, err := gLLM.RoundTrip(req, "data"); err == nil && resp.StatusCode == 200 {
+		resp.Body.Close()
+		t.Fatal("llm hub unexpectedly reached cletus service \"data\"")
+	}
+
+	req, _ = http.NewRequest("GET", "http://x/v1/ping", nil)
+	resp, err = gData.RoundTrip(req, "data")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("cletus -> data: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	// Capture initial cletus session ID from status file.
+	var initialStatus status.File
+	waitFor("multi-upstream status file", func() bool {
+		f, err := status.Read(statusPath)
+		if err != nil || !f.Connected || len(f.Upstreams) != 2 || len(f.Services) != 2 {
+			return false
+		}
+		initialStatus = f
+		return f.Upstreams[0].SessionID != "" && f.Upstreams[1].SessionID != ""
+	})
+	origLLMSession := initialStatus.Upstreams[0].SessionID
+	origDataSession := initialStatus.Upstreams[1].SessionID
+
+	// Hold an active stream open on cletus hub while reloading ONLY llm.
+	req, _ = http.NewRequest("POST", "http://x/v1/stream", nil)
+	streamResp, err := gData.RoundTrip(req, "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer streamResp.Body.Close()
+	buf := make([]byte, len("data: one\n\n"))
+	if _, err := io.ReadFull(streamResp.Body, buf); err != nil || string(buf) != "data: one\n\n" {
+		t.Fatalf("first event: %q %v", buf, err)
+	}
+
+	// Modify ONLY llm's service idle-timeout and send SIGHUP.
+	writeCfg("45s")
+	signals <- syscall.SIGHUP
+
+	// llm rolls over to a new session ID; cletus MUST keep its exact original
+	// session ID and never drain!
+	waitFor("llm reloaded with new session", func() bool {
+		f, err := status.Read(statusPath)
+		if err != nil || len(f.Upstreams) != 2 {
+			return false
+		}
+		l1, d1 := gLLM.Sessions()
+		return l1 == 1 && d1 == 0 && f.Upstreams[0].SessionID != "" && f.Upstreams[0].SessionID != origLLMSession
+	})
+	if l2, d2 := gData.Sessions(); l2 != 1 || d2 != 0 {
+		t.Fatalf("untouched cletus hub had sessions=%d draining=%d during llm-only reload", l2, d2)
+	}
+	afterReload, err := status.Read(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterReload.Upstreams[1].SessionID != origDataSession {
+		t.Fatalf("untouched cletus session changed: %s -> %s", origDataSession, afterReload.Upstreams[1].SessionID)
+	}
+
+	// Finish the cletus stream cleanly.
+	close(releaseData)
+	rest, err := io.ReadAll(streamResp.Body)
+	if err != nil || !strings.Contains(string(rest), "data: two\n\n") {
+		t.Fatalf("cletus stream broken: %q %v", rest, err)
+	}
+
+	// Graceful stop drains both hubs.
+	signals <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run returned error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("run did not exit on SIGTERM\nlog:\n%s", logBuf.String())
+	}
+}
+
+func indent6(s string) string {
+	var b strings.Builder
+	for _, l := range strings.Split(strings.TrimRight(s, "\n"), "\n") {
+		b.WriteString("      " + l + "\n")
+	}
+	return b.String()
+}

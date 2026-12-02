@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	MaxUpstreams      = 16
 	MaxServices       = 256
 	MaxPorts          = 64
 	MaxEndpoints      = 64
@@ -28,14 +29,15 @@ const (
 )
 
 var (
-	topFields      = []string{"site", "upstream", "access-log", "status-file", "key-server", "services"}
-	upstreamFields = []string{"url", "token", "public-keys", "proxy", "ca-certificate"}
-	httpFields     = []string{"kind", "address", "allowed-endpoints", "models", "health", "api-key", "max-concurrent-requests", "max-requests-per-minute", "idle-timeout"}
-	machineFields  = []string{"address", "ports"}
+	topFields           = []string{"site", "upstream", "upstreams", "access-log", "status-file", "key-server", "services"}
+	upstreamFields      = []string{"url", "token", "public-keys", "proxy", "ca-certificate"}
+	namedUpstreamFields = []string{"site", "url", "token", "public-keys", "proxy", "ca-certificate"}
+	httpFields          = []string{"kind", "upstream", "address", "allowed-endpoints", "models", "health", "api-key", "max-concurrent-requests", "max-requests-per-minute", "idle-timeout"}
+	machineFields       = []string{"upstream", "address", "ports"}
 	// portFields are a machine port's settings: an http service's, but its
 	// address is the machine's host and its port number.
-	portFields = []string{"allowed-endpoints", "models", "health", "api-key", "max-concurrent-requests", "max-requests-per-minute", "idle-timeout"}
-	s3Fields   = []string{"kind", "address", "bucket", "access-key", "secret-key", "region", "encryption", "encryption-key", "ca-certificate", "read-only", "max-file-size", "max-concurrent-requests"}
+	portFields = []string{"upstream", "allowed-endpoints", "models", "health", "api-key", "max-concurrent-requests", "max-requests-per-minute", "idle-timeout"}
+	s3Fields   = []string{"kind", "upstream", "address", "bucket", "access-key", "secret-key", "region", "encryption", "encryption-key", "ca-certificate", "read-only", "max-file-size", "max-concurrent-requests"}
 	// v02Keys are top-level keys only a v0.2 file has.
 	v02Keys = []string{"name", "access_log", "chat", "anthropic", "embeddings", "rerank", "transcription", "speech", "image", "document", "conversion", "realtime", "storage", "custom"}
 )
@@ -116,12 +118,20 @@ func Parse(data []byte) (*Config, error) {
 	if !protocol.ValidSiteName(c.Site) {
 		return nil, at(site, "", "site %q must be the connector's name in Eidonix Setup: 1-40 lowercase letters, digits or -, starting with a letter or digit", c.Site)
 	}
-	up := fields["upstream"]
-	if up == nil {
-		return nil, &lineError{root.Line, "upstream is required (url, token and public-keys from Eidonix Setup)"}
-	}
-	if c.Upstream, err = parseUpstream(up); err != nil {
-		return nil, err
+	up, ups := fields["upstream"], fields["upstreams"]
+	switch {
+	case up == nil && ups == nil:
+		return nil, &lineError{root.Line, "upstream is required (or upstreams, with url, token and public-keys from Eidonix Setup)"}
+	case up != nil && ups != nil:
+		return nil, at(ups, "", "upstream and upstreams cannot both be set; use upstream for one hub or upstreams for multiple hubs")
+	case up != nil:
+		if c.Upstream, err = parseUpstream(up, "upstream", false); err != nil {
+			return nil, err
+		}
+	default:
+		if c.Upstreams, err = parseUpstreams(ups); err != nil {
+			return nil, err
+		}
 	}
 	if n := fields["access-log"]; n != nil {
 		if c.AccessLog, err = text(n, "", "access-log"); err != nil {
@@ -145,30 +155,32 @@ func Parse(data []byte) (*Config, error) {
 		}
 	}
 	section := fields["services"]
-	if section == nil || section.Tag == "!!null" {
-		return c, nil
-	}
-	if section.Kind != yaml.MappingNode {
-		return nil, at(section, "", "services must be a set of services by name (name: then its settings)")
-	}
-	lines := map[string]int{}
-	for i := 0; i+1 < len(section.Content); i += 2 {
-		k, v := section.Content[i], section.Content[i+1]
-		if k.Kind != yaml.ScalarNode || !protocol.ValidServiceName(k.Value) {
-			return nil, at(k, "", "service name %q must be 1-40 lowercase letters, digits or -, starting with a letter or digit", k.Value)
+	if section != nil && section.Tag != "!!null" {
+		if section.Kind != yaml.MappingNode {
+			return nil, at(section, "", "services must be a set of services by name (name: then its settings)")
 		}
-		if prior, dup := lines[k.Value]; dup {
-			return nil, at(k, fmt.Sprintf("service %q", k.Value), "name already used on line %d; names must be unique in the file", prior)
+		lines := map[string]int{}
+		for i := 0; i+1 < len(section.Content); i += 2 {
+			k, v := section.Content[i], section.Content[i+1]
+			if k.Kind != yaml.ScalarNode || !protocol.ValidServiceName(k.Value) {
+				return nil, at(k, "", "service name %q must be 1-40 lowercase letters, digits or -, starting with a letter or digit", k.Value)
+			}
+			if prior, dup := lines[k.Value]; dup {
+				return nil, at(k, fmt.Sprintf("service %q", k.Value), "name already used on line %d; names must be unique in the file", prior)
+			}
+			lines[k.Value] = k.Line
+			s, err := parseService(k, v)
+			if err != nil {
+				return nil, err
+			}
+			c.Services = append(c.Services, s)
 		}
-		lines[k.Value] = k.Line
-		s, err := parseService(k, v)
-		if err != nil {
-			return nil, err
+		if len(c.Services) > MaxServices {
+			return nil, fmt.Errorf("at most %d services", MaxServices)
 		}
-		c.Services = append(c.Services, s)
 	}
-	if len(c.Services) > MaxServices {
-		return nil, fmt.Errorf("at most %d services", MaxServices)
+	if err := resolveUpstreams(c, fields["key-server"]); err != nil {
+		return nil, err
 	}
 	return c, nil
 }
@@ -306,12 +318,51 @@ func FormatSize(n int64) string {
 	return strconv.FormatInt(n, 10)
 }
 
-func parseUpstream(n *yaml.Node) (Upstream, error) {
-	const ctx = "upstream"
+func parseUpstreams(n *yaml.Node) ([]Upstream, error) {
+	if n.Kind != yaml.MappingNode || len(n.Content) == 0 {
+		return nil, at(n, "", "upstreams must list 1 to %d named upstreams (name: then url, token, public-keys)", MaxUpstreams)
+	}
+	if len(n.Content)/2 > MaxUpstreams {
+		return nil, at(n, "", "at most %d upstreams", MaxUpstreams)
+	}
+	seen := map[string]int{}
+	out := make([]Upstream, 0, len(n.Content)/2)
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], n.Content[i+1]
+		if k.Kind != yaml.ScalarNode || !protocol.ValidServiceName(k.Value) {
+			return nil, at(k, "", "upstream name %q must be 1-40 lowercase letters, digits or -, starting with a letter or digit", k.Value)
+		}
+		if prior, dup := seen[k.Value]; dup {
+			return nil, at(k, fmt.Sprintf("upstream %q", k.Value), "name already used on line %d; upstream names must be unique", prior)
+		}
+		seen[k.Value] = k.Line
+		u, err := parseUpstream(v, fmt.Sprintf("upstream %q", k.Value), true)
+		if err != nil {
+			return nil, err
+		}
+		u.Name = k.Value
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+func parseUpstream(n *yaml.Node, ctx string, named bool) (Upstream, error) {
 	var u Upstream
-	f, err := mapping(n, ctx, upstreamFields)
+	allowed := upstreamFields
+	if named {
+		allowed = namedUpstreamFields
+	}
+	f, err := mapping(n, ctx, allowed)
 	if err != nil {
 		return u, err
+	}
+	if s := f["site"]; s != nil {
+		if u.Site, err = line(s, ctx, "site"); err != nil {
+			return u, err
+		}
+		if !protocol.ValidSiteName(u.Site) {
+			return u, at(s, ctx, "site %q must be 1-40 lowercase letters, digits or -, starting with a letter or digit", u.Site)
+		}
 	}
 	for _, req := range []string{"url", "token", "public-keys"} {
 		if f[req] == nil {
@@ -455,6 +506,11 @@ func parseService(k, n *yaml.Node) (Service, error) {
 	f, err := mapping(n, ctx, fieldsOf(s.Kind))
 	if err != nil {
 		return s, err
+	}
+	if v := f["upstream"]; v != nil {
+		if s.Upstream, err = line(v, ctx, "upstream"); err != nil {
+			return s, err
+		}
 	}
 	if f["address"] == nil {
 		return s, at(k, ctx, "address is required (where the service runs, e.g. 10.0.0.5:8000 or https://host:8443)")
@@ -640,7 +696,7 @@ func parseMachine(k, n *yaml.Node) (Service, error) {
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		key := n.Content[i]
 		for _, f := range portFields {
-			if key.Value == f {
+			if key.Value == f && key.Value != "upstream" {
 				return s, at(key, ctx, "%s is a setting of each port; put it under the port it applies to", key.Value)
 			}
 		}
@@ -648,6 +704,11 @@ func parseMachine(k, n *yaml.Node) (Service, error) {
 	f, err := mapping(n, ctx, machineFields)
 	if err != nil {
 		return s, err
+	}
+	if v := f["upstream"]; v != nil {
+		if s.Upstream, err = line(v, ctx, "upstream"); err != nil {
+			return s, err
+		}
 	}
 	if f["address"] == nil {
 		return s, at(k, ctx, "address is required: the machine's host, e.g. 10.0.0.5 (its ports are listed under ports)")
@@ -681,6 +742,11 @@ func parseMachine(k, n *yaml.Node) (Service, error) {
 		}
 		p := Service{Name: s.Name + ":" + pk.Value, Kind: KindHTTP, Line: pk.Line,
 			MaxConcurrentRequests: DefaultMaxConcurrentRequests, IdleTimeout: DefaultIdleTimeout}
+		if v := pf["upstream"]; v != nil {
+			if p.Upstream, err = line(v, pctx, "upstream"); err != nil {
+				return s, err
+			}
+		}
 		p.Address = net.JoinHostPort(host, pk.Value)
 		p.URL = scheme + "://" + p.Address
 		if err := parseHTTP(&p, pf, pk, pctx); err != nil {
@@ -693,7 +759,7 @@ func parseMachine(k, n *yaml.Node) (Service, error) {
 		s.MaxConcurrentRequests += p.MaxConcurrentRequests
 		s.IdleTimeout = max(s.IdleTimeout, p.IdleTimeout)
 	}
-	return s, checkMachine(s)
+	return s, nil
 }
 
 // parseHost reads a machine's address: its host, or https://host for TLS,
@@ -752,4 +818,116 @@ func checkMachine(s Service) error {
 func port(p Service) string {
 	_, n, _ := strings.Cut(p.Name, ":")
 	return n
+}
+
+// resolveUpstreams validates per-service, per-port and key-server upstream
+// assignments and runs checkMachine for each upstream slice of a machine.
+func resolveUpstreams(c *Config, ksNode *yaml.Node) error {
+	if !c.MultiUpstream() {
+		for _, s := range c.Services {
+			if s.Upstream != "" {
+				return &lineError{s.Line, fmt.Sprintf("service %q: upstream is only used with top-level upstreams (not single upstream)", s.Name)}
+			}
+			if s.Machine() {
+				for _, p := range s.Ports {
+					if p.Upstream != "" {
+						return &lineError{p.Line, fmt.Sprintf("machine %q port %s: upstream is only used with top-level upstreams (not single upstream)", s.Name, port(p))}
+					}
+				}
+				if err := checkMachine(s); err != nil {
+					return err
+				}
+			}
+		}
+		if c.KeyServer != nil && c.KeyServer.Upstream != "" {
+			line := 1
+			if ksNode != nil {
+				line = ksNode.Line
+			}
+			return &lineError{line, "key-server: upstream is only used with top-level upstreams (not single upstream)"}
+		}
+		return nil
+	}
+
+	known := make(map[string]bool, len(c.Upstreams))
+	names := make([]string, 0, len(c.Upstreams))
+	for _, u := range c.Upstreams {
+		known[u.Name] = true
+		names = append(names, u.Name)
+	}
+	sole := ""
+	if len(c.Upstreams) == 1 {
+		sole = c.Upstreams[0].Name
+	}
+	choices := strings.Join(names, ", ")
+
+	for i := range c.Services {
+		s := &c.Services[i]
+		if s.Machine() {
+			if s.Upstream != "" && !known[s.Upstream] {
+				return &lineError{s.Line, fmt.Sprintf("machine %q: unknown upstream %q (configured upstreams: %s)", s.Name, s.Upstream, choices)}
+			}
+			byUpstream := map[string][]Service{}
+			var upOrder []string
+			for j := range s.Ports {
+				p := &s.Ports[j]
+				eff := p.Upstream
+				if eff == "" {
+					eff = s.Upstream
+				}
+				if eff == "" {
+					eff = sole
+				}
+				if eff == "" {
+					return &lineError{p.Line, fmt.Sprintf("machine %q port %s: upstream is required when multiple upstreams are configured (choose one of: %s)", s.Name, port(*p), choices)}
+				}
+				if !known[eff] {
+					return &lineError{p.Line, fmt.Sprintf("machine %q port %s: unknown upstream %q (configured upstreams: %s)", s.Name, port(*p), eff, choices)}
+				}
+				p.Upstream = eff
+				if _, ok := byUpstream[eff]; !ok {
+					upOrder = append(upOrder, eff)
+				}
+				byUpstream[eff] = append(byUpstream[eff], *p)
+			}
+			for _, uName := range upOrder {
+				slice := *s
+				slice.Ports = byUpstream[uName]
+				if err := checkMachine(slice); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		eff := s.Upstream
+		if eff == "" {
+			eff = sole
+		}
+		if eff == "" {
+			return &lineError{s.Line, fmt.Sprintf("service %q: upstream is required when multiple upstreams are configured (choose one of: %s)", s.Name, choices)}
+		}
+		if !known[eff] {
+			return &lineError{s.Line, fmt.Sprintf("service %q: unknown upstream %q (configured upstreams: %s)", s.Name, eff, choices)}
+		}
+		s.Upstream = eff
+	}
+
+	if c.KeyServer != nil {
+		eff := c.KeyServer.Upstream
+		if eff == "" {
+			eff = sole
+		}
+		line := 1
+		if ksNode != nil {
+			line = ksNode.Line
+		}
+		if eff == "" {
+			return &lineError{line, fmt.Sprintf("key-server: upstream is required when multiple upstreams are configured (choose one of: %s)", choices)}
+		}
+		if !known[eff] {
+			return &lineError{line, fmt.Sprintf("key-server: unknown upstream %q (configured upstreams: %s)", eff, choices)}
+		}
+		c.KeyServer.Upstream = eff
+	}
+	return nil
 }

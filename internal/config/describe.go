@@ -15,19 +15,41 @@ import (
 // Describe explains the configuration back in sentences, as `check` prints it.
 func (c *Config) Describe() string {
 	var b strings.Builder
-	keys := "1 public key"
-	if len(c.Upstream.PublicKeys) != 1 {
-		keys = fmt.Sprintf("%d public keys", len(c.Upstream.PublicKeys))
-	}
-	host := upstreamHost(c.Upstream.URL)
 	fmt.Fprintf(&b, "Site %s (must match the connector's name in Eidonix Setup).\n", c.Site)
-	if c.Upstream.Proxy != "" {
-		fmt.Fprintf(&b, "Connects to upstream %s through the web proxy %s (%s).\n", host, HostPort(c.Upstream.Proxy), keys)
+	if c.MultiUpstream() {
+		for _, u := range c.Upstreams {
+			keys := "1 public key"
+			if len(u.PublicKeys) != 1 {
+				keys = fmt.Sprintf("%d public keys", len(u.PublicKeys))
+			}
+			host := upstreamHost(u.URL)
+			siteNote := ""
+			if u.Site != "" && u.Site != c.Site {
+				siteNote = fmt.Sprintf(" as site %s", u.Site)
+			}
+			if u.Proxy != "" {
+				fmt.Fprintf(&b, "Upstream %s: connects to %s%s through the web proxy %s (%s).\n", u.Name, host, siteNote, HostPort(u.Proxy), keys)
+			} else {
+				fmt.Fprintf(&b, "Upstream %s: connects to %s%s (%s).\n", u.Name, host, siteNote, keys)
+			}
+			if u.CACertificate != "" {
+				fmt.Fprintf(&b, "Upstream %s: also trusts the configured CA certificate for the upstream connection.\n", u.Name)
+			}
+		}
 	} else {
-		fmt.Fprintf(&b, "Connects to upstream %s (%s).\n", host, keys)
-	}
-	if c.Upstream.CACertificate != "" {
-		b.WriteString("Also trusts the configured CA certificate for the upstream connection.\n")
+		keys := "1 public key"
+		if len(c.Upstream.PublicKeys) != 1 {
+			keys = fmt.Sprintf("%d public keys", len(c.Upstream.PublicKeys))
+		}
+		host := upstreamHost(c.Upstream.URL)
+		if c.Upstream.Proxy != "" {
+			fmt.Fprintf(&b, "Connects to upstream %s through the web proxy %s (%s).\n", host, HostPort(c.Upstream.Proxy), keys)
+		} else {
+			fmt.Fprintf(&b, "Connects to upstream %s (%s).\n", host, keys)
+		}
+		if c.Upstream.CACertificate != "" {
+			b.WriteString("Also trusts the configured CA certificate for the upstream connection.\n")
+		}
 	}
 	switch len(c.Services) {
 	case 0:
@@ -43,11 +65,19 @@ func (c *Config) Describe() string {
 		if s.Machine() {
 			// A machine: one line per port, named <machine>:<port>.
 			for _, p := range s.Ports {
-				fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", p.Name, p.Kind, p.Host(), p.details())
+				if c.MultiUpstream() {
+					fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%s\n", p.Name, p.Upstream, p.Kind, p.Host(), p.details())
+				} else {
+					fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", p.Name, p.Kind, p.Host(), p.details())
+				}
 			}
 			continue
 		}
-		fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", s.Name, s.Kind, s.Host(), s.details())
+		if c.MultiUpstream() {
+			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%s\n", s.Name, s.Upstream, s.Kind, s.Host(), s.details())
+		} else {
+			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", s.Name, s.Kind, s.Host(), s.details())
+		}
 	}
 	w.Flush()
 	b.Write(table.Bytes())

@@ -1,6 +1,23 @@
 # Changelog
 
-## 0.6.2 (unreleased)
+## 0.7.0
+
+### Connector
+
+**Multi-upstream routing (`upstreams:`).** A single `eidonix-connector` daemon
+can now connect to 1–16 named hubs (for example, routing inference services to
+`llm.eidonix.com` and S3 storage / `key-server` to `connect.eidonix.com`) from
+one configuration file, while remaining 100% backwards-compatible with existing
+single-`upstream:` configurations. Each named upstream opens its own isolated
+WSS/yamux session with its own site token and pinned Ed25519 hub keys, and only
+advertises or routes the services (and machine ports) assigned to it. On
+`SIGHUP`, only upstreams whose configuration changed roll over and drain, so
+editing an inference service does not disrupt active storage transfers on
+another hub. `eidonix-connector check` and `eidonix-connector status` report
+all configured upstreams and per-service upstream assignments
+([CONFIG.md](docs/CONFIG.md), [examples/multi-upstream.yaml](examples/multi-upstream.yaml)).
+
+## 0.6.2
 
 ### Hub
 

@@ -95,3 +95,45 @@ func TestPrint(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
+func TestPrintMultiUpstream(t *testing.T) {
+	now := time.Now()
+	since, errAt := now.Add(-20*time.Minute), now.Add(-2*time.Minute)
+	f := File{
+		Version: "0.7.0", Site: "plant-a", PID: 99, UpdatedAt: now.Add(-2 * time.Second),
+		Connected: false,
+		Upstreams: []Upstream{
+			{Name: "llm", Connected: true, HubURL: "https://llm.example.com", Hub: "plant-a", SessionID: "s-llm", ConnectedSince: &since},
+			{Name: "cletus", Connected: false, HubURL: "https://connect.example.com", LastError: "dial refused", LastErrorAt: &errAt},
+		},
+		Draining: []Draining{{Upstream: "llm", SessionID: "s-old", Since: now.Add(-30 * time.Second), InFlight: 1}},
+		Services: []Service{
+			{Name: "glm", Upstream: "llm", Kind: "http", Healthy: true, Health: "ok", InFlight: 2, MaxConcurrent: 64, Requests1h: 50, Errors1h: 0},
+			{Name: "s3-storage", Upstream: "cletus", Kind: "s3", Healthy: true, Health: "ok", InFlight: 0, MaxConcurrent: 16, Requests1h: 10, Errors1h: 1},
+		},
+	}
+	var out bytes.Buffer
+	Print(&out, f, now)
+	for _, want := range []string{
+		"Site        plant-a (eidonix-connector 0.7.0, pid 99)",
+		`Upstream    llm  connected to https://llm.example.com as "plant-a"`,
+		"session s-llm",
+		"Upstream    cletus  NOT connected to https://connect.example.com",
+		"last error: dial refused (2m ago)",
+		"Draining    llm session s-old since 30s ago, 1 in flight",
+		"SERVICE", "UPSTREAM",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in\n%s", want, out.String())
+		}
+	}
+	rows := map[string]string{}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 {
+			rows[fields[0]] = strings.Join(fields, " ")
+		}
+	}
+	if rows["glm"] != "glm llm http ok 2 64 50 0" || rows["s3-storage"] != "s3-storage cletus s3 ok 0 16 10 1" {
+		t.Fatalf("rows %v", rows)
+	}
+}

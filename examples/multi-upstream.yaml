@@ -1,0 +1,51 @@
+# Multi-upstream example: route inference services to llm.eidonix.com
+# (go-llm-proxy) and storage / Cletus-only endpoints to connect.eidonix.com
+# from a single eidonix-connector daemon.
+#
+# Each named upstream opens its own independent WSS/yamux tunnel with its own
+# site token and pinned Ed25519 hub public key. Each hub only sees the services
+# assigned to it. On SIGHUP, only upstreams whose configuration changed roll
+# over; untouched upstreams (such as active S3 transfers) keep running.
+site: my-site
+
+upstreams:
+  llm:
+    url: https://llm.eidonix.com
+    token: PASTE_LLM_HUB_TOKEN
+    public-keys: [PASTE_LLM_HUB_PUBLIC_KEY]
+  cletus:
+    url: https://connect.eidonix.com
+    token: PASTE_CLETUS_HUB_TOKEN
+    public-keys: [PASTE_CLETUS_HUB_PUBLIC_KEY]
+    # site: optional-different-site-name-on-cletus-hub
+
+services:
+  glm:
+    upstream: llm
+    address: 127.0.0.1:8000
+    allowed-endpoints: [POST /v1/*, GET /v1/models]
+    models: [GLM-5.3-Flash]
+    health: /health
+    max-concurrent-requests: 64
+
+  # A machine can set a default upstream and override individual ports.
+  cn0:
+    upstream: llm
+    address: 10.0.0.5
+    ports:
+      8000:
+        allowed-endpoints: [POST /v1/chat/completions, POST /v1/responses, GET /v1/models]
+        models: [qwen3.5-9b-vision]
+      8011:
+        upstream: cletus
+        allowed-endpoints: [WEBSOCKET /v1/stream, GET /v1/config]
+
+  s3-storage:
+    upstream: cletus
+    kind: s3
+    address: https://127.0.0.1:9000
+    bucket: my-cletus-bucket
+    access-key: PASTE_ACCESS_KEY
+    secret-key: PASTE_SECRET_KEY
+    encryption: sse-c
+    encryption-key: PASTE_SSE_C_KEY

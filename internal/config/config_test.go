@@ -137,12 +137,12 @@ func TestEmptyServices(t *testing.T) {
 }
 func TestUnknownSettingNamesLineAndService(t *testing.T) {
 	_, err := parse(t, "services:\n  gpu1:\n    address: 192.0.2.5:8000\n    allowed-endpoints: [POST /v1/*]\n    max_concurrency: 4\n")
-	want := `line 10: unknown setting "max_concurrency" in service "gpu1" (expected one of: kind, address, allowed-endpoints, models, health, api-key, max-concurrent-requests, max-requests-per-minute, idle-timeout)`
+	want := `line 10: unknown setting "max_concurrency" in service "gpu1" (expected one of: kind, upstream, address, allowed-endpoints, models, health, api-key, max-concurrent-requests, max-requests-per-minute, idle-timeout)`
 	if err == nil || err.Error() != want {
 		t.Fatalf("got  %v\nwant %s", err, want)
 	}
 	_, err = parse(t, "service:\n  a: {}\n")
-	if err == nil || !strings.HasPrefix(err.Error(), `line 6: unknown setting "service" (expected one of: site, upstream, access-log, status-file, key-server, services)`) {
+	if err == nil || !strings.HasPrefix(err.Error(), `line 6: unknown setting "service" (expected one of: site, upstream, upstreams, access-log, status-file, key-server, services)`) {
 		t.Fatal(err)
 	}
 	_, err = Parse([]byte("site: s\nupstream:\n  url: https://connect.example.com\n  tokn: x\n"))

@@ -22,7 +22,7 @@ const (
 )
 
 var (
-	keyServerFields = []string{"allowed-domains", "claim-ttl", "state-file", "link", "smtp"}
+	keyServerFields = []string{"upstream", "allowed-domains", "claim-ttl", "state-file", "link", "smtp"}
 	smtpFields      = []string{"address", "username", "password-file", "from", "from-name"}
 	smtpRequired    = []string{"address", "username", "password-file", "from"}
 	domainPattern   = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
@@ -32,6 +32,7 @@ var (
 // KeyServer is the key-server block: the connector issues, revokes and
 // hands over account keys for the people of AllowedDomains.
 type KeyServer struct {
+	Upstream       string
 	AllowedDomains []string
 	ClaimTTL       time.Duration
 	StateFile      string
@@ -57,6 +58,11 @@ func parseKeyServer(n *yaml.Node) (*KeyServer, error) {
 	f, err := mapping(n, ctx, keyServerFields)
 	if err != nil {
 		return nil, err
+	}
+	if u := f["upstream"]; u != nil {
+		if k.Upstream, err = line(u, ctx, "upstream"); err != nil {
+			return nil, err
+		}
 	}
 	for _, req := range []string{"allowed-domains", "smtp"} {
 		if f[req] == nil {
@@ -190,6 +196,10 @@ func (c *Config) checkKeyServerFiles() error {
 }
 
 func (k *KeyServer) describe() string {
-	return fmt.Sprintf("Issues account keys for %s and mails claim links (valid %s) from %s through %s; keeps its key state in %s.\n",
-		strings.Join(k.AllowedDomains, ", "), ShortDuration(k.ClaimTTL), k.SMTP.From, k.SMTP.Address, k.StateFile)
+	where := ""
+	if k.Upstream != "" {
+		where = " on upstream " + k.Upstream
+	}
+	return fmt.Sprintf("Issues account keys for %s%s and mails claim links (valid %s) from %s through %s; keeps its key state in %s.\n",
+		strings.Join(k.AllowedDomains, ", "), where, ShortDuration(k.ClaimTTL), k.SMTP.From, k.SMTP.Address, k.StateFile)
 }
